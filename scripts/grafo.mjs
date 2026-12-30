@@ -103,7 +103,8 @@ function enmascarar(t, leng) {
     }
     if (c === '`' && leng === 'js') { i = plantilla(i + 1); previo = '('; if (t[i - 1] === '`') previo = 'x'; continue; }
     if (c === '`' && leng === 'go') { let j = t.indexOf('`', i + 1); j = j < 0 ? n : j + 1; borrar(cod, i, j); i = j; continue; }
-    if (c === '/' && leng === 'js' && (previo === '' || '(,=:[!&|?{};+'.includes(previo) || /\breturn\s{0,5}$/.test(t.slice(Math.max(0, i - 12), i)))) {
+    if (c === '/' && d !== '>' && leng === 'js' && ( // "/>" cierra una etiqueta JSX
+      previo === '' || '(,=:[!&|?{};+'.includes(previo) || /\breturn\s{0,5}$/.test(t.slice(Math.max(0, i - 12), i)))) {
       let j = i + 1, clase = false, ok = false;
       const tope = Math.min(n, i + 1000); // sin tope, un archivo hostil lo haría cuadrático
       while (j < tope && t[j] !== '\n') {
@@ -228,12 +229,26 @@ function definiciones(cod, leng) {
   } else {
     const par = parejas(cod);
     for (const d of defs) {
+      if (cod.startsWith('=>', d.finDecl - 2)) { d.fin = finFlecha(cod, d.finDecl, par); continue; }
       const a = cod[d.finDecl - 1] === '{' ? d.finDecl - 1 : abre(cod, d.finDecl);
       if (a >= 0 && par.has(a)) d.fin = par.get(a);
       else { const f = cod.indexOf('\n', d.finDecl); d.fin = f < 0 ? cod.length : f; }
     }
   }
   return defs;
+}
+function finFlecha(cod, desde, par) { // cuerpo entre llaves, o una expresión hasta ; , salto o cierre
+  let i = desde;
+  const fin = Math.min(cod.length, desde + 2000);
+  while (i < fin && /\s/.test(cod[i])) i++;
+  if (cod[i] === '{' && par.has(i)) return par.get(i);
+  for (let prof = 0; i < fin; i++) {
+    const c = cod[i];
+    if ('([{'.includes(c)) prof++;
+    else if (')]}'.includes(c)) { if (--prof < 0) return i - 1; }
+    else if (prof === 0 && (c === ';' || c === ',' || (c === '\n' && !/^\s{0,200}[.?:&|+]/.test(cod.slice(i + 1, i + 202))))) return i;
+  }
+  return i;
 }
 function abre(cod, desde) { // "{" del cuerpo, saltando paréntesis de la firma
   let prof = cod[desde - 1] === '(' ? 1 : 0;
@@ -341,9 +356,13 @@ function construir(raiz) {
         d.id = unico(fid + '#' + nom);
         if (padre?.tipo === 'clase') d.metodo = true;
         nodos.set(d.id, { id: d.id, nombre: nom, tipo: d.metodo && d.tipo === 'función' ? 'método' : d.tipo, archivo: fid, linea: linea(d.ini) });
-        if (!a.defs.has(d.nombre)) a.defs.set(d.nombre, d);
+        // Una función declarada dentro de otra solo es visible dentro de ella.
+        if (padre && padre.tipo !== 'clase') d.ambito = padre;
+        d.seg = s;
+        if (!a.defs.has(d.nombre)) a.defs.set(d.nombre, []);
+        a.defs.get(d.nombre).push(d);
         if (!porNombre.has(d.nombre)) porNombre.set(d.nombre, []);
-        porNombre.get(d.nombre).push(d);
+        if (!d.ambito) porNombre.get(d.nombre).push(d);
         pila.push(d);
       }
     }
@@ -357,11 +376,15 @@ function construir(raiz) {
   for (const a of archivos) {
     const fid = idArchivo.get(a.rel);
     const vecinos = a.importa.map((r) => porRuta.get(r));
-    const buscar = (nom, miembro, llamada, propio) => {
-      const local = a.defs.get(nom);
+    const buscar = (nom, miembro, llamada, propio, s, p) => {
+      let local = null; // la declaración visible más interna
+      for (const d of (a.defs.get(nom) ?? []).slice(0, 50)) {
+        if (d.ambito && (d.seg !== s || p < d.ambito.ini || p > d.ambito.fin)) continue;
+        if (!local || (d.ambito && (!local.ambito || d.ambito.ini > local.ambito.ini))) local = d;
+      }
       if (local && (!miembro || propio) && (propio || !local.metodo || llamada)) return [local, true];
       if (miembro && COMUNES.has(nom)) return null;
-      for (const v of vecinos) { const d = v.defs.get(nom); if (d && (miembro || !d.metodo)) return [d, !miembro]; }
+      for (const v of vecinos) { const d = v.defs.get(nom)?.find((y) => !y.ambito); if (d && (miembro || !d.metodo)) return [d, !miembro]; }
       if (!llamada) return null;
       const c = porNombre.get(nom);
       return c?.length === 1 && (miembro || !c[0].metodo) ? [c[0], false] : null;
@@ -377,9 +400,11 @@ function construir(raiz) {
         const antes = s.cod.slice(Math.max(0, p - 8), p), sig = s.cod.slice(p + nom.length, p + nom.length + 12);
         const miembro = /(?:\.|->|::)\s?$/.test(antes) && !/\.\.\.$/.test(antes);
         const llamada = /^\s{0,10}\(/.test(sig) || /<$/.test(antes);
-        if (!llamada && (miembro || /^\s{0,5}(?::(?!:)|=(?![=>]))/.test(sig))) continue;
+        if (!llamada && (miembro || /^\s{0,5}=(?![=>])/.test(sig))) continue;
+        // "nombre: valor" declara una clave o un tipo; "x ? nombre : y" sí es un uso.
+        if (!llamada && /^\s{0,10}:(?!:)/.test(sig) && !/[?|&:=+!]\s{0,60}$/.test(s.cod.slice(Math.max(0, p - 61), p))) continue;
         const propio = /(?:this|self)(?:\.|->|::)\s?$/.test(antes);
-        const r = buscar(nom, miembro, llamada, propio);
+        const r = buscar(nom, miembro, llamada, propio, s, p);
         if (r) unir(pila.at(-1)?.id ?? fid, r[0].id, llamada ? 'llama' : 'usa', r[1]);
       }
     }
